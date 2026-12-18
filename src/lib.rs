@@ -17,13 +17,58 @@ pub trait BuildMetric {
     fn build(&self) -> Self::Metric;
 }
 
+pub trait Metric<A, B> {
+    type Distance: Distance;
+
+    fn distance(&mut self, a: A, b: B) -> Self::Distance;
+}
+
 #[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Levenshtein<E, D = usize>(PhantomData<(E, D)>);
+pub struct As<M, D>(M, PhantomData<D>);
 
-impl<E, D: Distance> BuildMetric for Levenshtein<E, D> {
+impl<M: BuildMetric, D: Distance> BuildMetric for As<M, D> {
     type Distance = D;
-    type Metric = LevenshteinMetric<E, D>;
+    type Metric = AsMetric<M::Metric, D>;
+
+    fn build(&self) -> Self::Metric {
+        Self::Metric {
+            metric: self.0.build(),
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<M: BuildMetric, D> From<M> for As<M, D> {
+    fn from(value: M) -> Self {
+        Self(value, PhantomData)
+    }
+}
+
+#[derive(Debug)]
+pub struct AsMetric<M, D> {
+    metric: M,
+    _phantom: PhantomData<D>,
+}
+
+impl<A, B, M: Metric<A, B>, D: Distance + 'static> Metric<A, B> for AsMetric<M, D>
+where
+    M::Distance: AsPrimitive<D>,
+{
+    type Distance = D;
+
+    fn distance(&mut self, a: A, b: B) -> Self::Distance {
+        self.metric.distance(a, b).as_()
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Levenshtein<E>(PhantomData<E>);
+
+impl<E> BuildMetric for Levenshtein<E> {
+    type Distance = usize;
+    type Metric = LevenshteinMetric<E>;
 
     fn build(&self) -> Self::Metric {
         Self::Metric {
@@ -33,26 +78,16 @@ impl<E, D: Distance> BuildMetric for Levenshtein<E, D> {
     }
 }
 
-pub trait Metric<A, B> {
-    type Distance: Distance;
-
-    fn distance(&mut self, a: A, b: B) -> Self::Distance;
-}
-
 #[derive(Debug)]
-pub struct LevenshteinMetric<E, D> {
+pub struct LevenshteinMetric<E> {
     cache: Vec<usize>,
-    _phantom: PhantomData<(E, D)>,
+    _phantom: PhantomData<E>,
 }
 
-impl<A: AsRef<[E]>, B: AsRef<[E]>, E: PartialEq, D: Distance + 'static> Metric<A, B>
-    for LevenshteinMetric<E, D>
-where
-    usize: AsPrimitive<D>,
-{
-    type Distance = D;
+impl<A: AsRef<[E]>, B: AsRef<[E]>, E: PartialEq> Metric<A, B> for LevenshteinMetric<E> {
+    type Distance = usize;
 
-    fn distance(&mut self, a: A, b: B) -> D {
+    fn distance(&mut self, a: A, b: B) -> Self::Distance {
         let mut a = a.as_ref();
         let mut b = b.as_ref();
 
@@ -60,35 +95,113 @@ where
             (a, b) = (b, a);
         }
 
-        while !b.is_empty() && a.first() == b.first() {
-            a = &a[1..];
-            b = &b[1..];
+        if b.is_empty() {
+            a.len()
+        } else if b.len() > usize::BITS as usize {
+            naive(a, b, &mut self.cache)
+        } else {
+            myers(a, b, |a| {
+                b.iter()
+                    .enumerate()
+                    .fold(0usize, |eq, (i, b)| eq | (usize::from(a == b) << i))
+            })
         }
+    }
+}
 
-        while !b.is_empty() && a.last() == b.last() {
-            a = &a[..a.len() - 1];
-            b = &b[..b.len() - 1];
+#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LevenshteinU8;
+
+impl BuildMetric for LevenshteinU8 {
+    type Distance = usize;
+    type Metric = LevenshteinU8Metric;
+
+    fn build(&self) -> Self::Metric {
+        Self::Metric { cache: Vec::new() }
+    }
+}
+
+#[derive(Debug)]
+pub struct LevenshteinU8Metric {
+    cache: Vec<usize>,
+}
+
+impl<A: AsRef<[u8]>, B: AsRef<[u8]>> Metric<A, B> for LevenshteinU8Metric {
+    type Distance = usize;
+
+    fn distance(&mut self, a: A, b: B) -> Self::Distance {
+        let mut a = a.as_ref();
+        let mut b = b.as_ref();
+
+        if a.len() < b.len() {
+            (a, b) = (b, a);
         }
 
         if b.is_empty() {
-            return a.len().as_();
-        }
-
-        self.cache.clear();
-        self.cache.extend(1..=b.len());
-
-        let mut result = b.len();
-
-        for (mut last, a) in a.iter().enumerate() {
-            result = last + 1;
-            for (b, cache) in b.iter().zip(&mut self.cache) {
-                result = (last + usize::from(a != b)).min(*cache + 1).min(result + 1);
-                (last, *cache) = (*cache, result);
+            a.len()
+        } else if b.len() > usize::BITS as usize {
+            naive(a, b, &mut self.cache)
+        } else {
+            let mut eq = [0usize; 256];
+            for (i, &b) in b.iter().enumerate() {
+                eq[usize::from(b)] |= 1usize << i;
             }
+            myers(a, b, |&a| eq[usize::from(a)])
+        }
+    }
+}
+
+fn naive<E: PartialEq>(a: &[E], b: &[E], cache: &mut Vec<usize>) -> usize {
+    cache.clear();
+    cache.extend(1..=b.len());
+
+    let mut score = b.len();
+
+    for (mut last, a) in a.iter().enumerate() {
+        score = last + 1;
+        for (b, cache) in b.iter().zip(&mut *cache) {
+            score = (last + usize::from(a != b)).min(*cache + 1).min(score + 1);
+            (last, *cache) = (*cache, score);
+        }
+    }
+
+    score
+}
+
+fn myers<E>(a: &[E], b: &[E], mut eq: impl FnMut(&E) -> usize) -> usize {
+    // https://dl.acm.org/doi/pdf/10.1145/316542.316550
+
+    let high_bit = 1usize << (b.len() - 1);
+
+    let mut pv = usize::MAX;
+    let mut mv = 0usize;
+    let mut score = b.len();
+
+    for a in a {
+        let eq = eq(a);
+
+        let xv = eq | mv;
+
+        let xh = (((eq & pv).wrapping_add(pv)) ^ pv) | eq;
+
+        let mut ph = mv | !(xh | pv);
+        let mut mh = pv & xh;
+
+        if ph & high_bit != 0 {
+            score += 1;
+        } else if mh & high_bit != 0 {
+            score -= 1;
         }
 
-        result.as_()
+        ph = (ph << 1) | 1;
+        mh <<= 1;
+
+        pv = mh | !(xv | ph);
+        mv = ph & xv;
     }
+
+    score
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize))]
