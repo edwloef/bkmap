@@ -101,7 +101,6 @@ impl<A: AsRef<[E]>, B: AsRef<[E]>, E: PartialEq> Metric<A, B> for LevenshteinMet
             if a.len() <= usize::BITS as usize {
                 (a, b) = (b, a);
             }
-
             myers(a, b, |a| {
                 b.iter()
                     .enumerate()
@@ -148,11 +147,19 @@ impl<A: AsRef<[u8]>, B: AsRef<[u8]>> Metric<A, B> for LevenshteinU8Metric {
             if a.len() <= usize::BITS as usize {
                 (a, b) = (b, a);
             }
-            let mut eq = [0usize; 256];
-            for (i, &b) in b.iter().enumerate() {
-                eq[usize::from(b)] |= 1usize << i;
+            if b.len() <= (usize::BITS as usize) << 2 >> a.len() {
+                myers(a, b, |a| {
+                    b.iter()
+                        .enumerate()
+                        .fold(0usize, |eq, (i, b)| eq | (usize::from(a == b) << i))
+                })
+            } else {
+                let mut eq = [0usize; 256];
+                for (i, &b) in b.iter().enumerate() {
+                    eq[usize::from(b)] |= 1usize << i;
+                }
+                myers(a, b, |&a| eq[usize::from(a)])
             }
-            myers(a, b, |&a| eq[usize::from(a)])
         } else {
             naive(a, b, &mut self.cache)
         }
